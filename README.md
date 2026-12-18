@@ -4,6 +4,12 @@ Single-request inference for Qwen4-35B-A3B UD-Q6_K_XL using a pinned llama.cpp S
 
 On the December 18, 2026 restart test, the minimum measured speedup across the frozen benchmark was **1.84×**. The geometric mean decode speedup across five text tasks was **2.56×**. The research goal of 4× across workloads remains open. One 131,072-token slot was validated separately. The research scheduler is paused.
 
+[![Watch the 53-second animation about adaptive MTP on two Intel Arc Pro B70 GPUs](docs/media/Qwen4-dual-B70.png)][animation]
+
+[Watch the animation][animation] (53 seconds, silent, 1080p) to see how the draft length changes, how Qwen4 checks each proposal, and how the two GPUs share expert computations.
+
+[animation]: https://raw.githubusercontent.com/leonardoeloy/qwen4-35b-solospec-SYCL/master/docs/media/Qwen4-dual-B70.mp4
+
 | Workload | Baseline tokens/s | Optimized tokens/s | End-to-end speedup |
 |---|---:|---:|---:|
 | Original prose | 68.6 | 127.5 | 1.84× |
