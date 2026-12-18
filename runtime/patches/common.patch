@@ -1,0 +1,183 @@
+--- a/common/sampling.cpp
++++ b/common/sampling.cpp
+@@ -1,3 +1,4 @@
++#include "compact.hpp"
+ #include "sampling.h"
+ 
+ #include "common.h"
+@@ -156,6 +157,23 @@
+         } else {
+             const auto * logits = llama_get_logits_ith(ctx, idx);
+             GGML_ASSERT(logits != nullptr);
++            int32_t ns=0;
++            llama_vocab_get_suppress_tokens(vocab,&ns);
++            bool eligible=!grmr && (!rbudget || common_reasoning_budget_get_state(rbudget)!=REASONING_BUDGET_FORCING)
++                && !params.backend_sampling && params.mirostat==0 && params.logit_bias.empty() && ns==0
++                && params.penalty_repeat==1 && params.penalty_freq==0 && params.penalty_present==0
++                && params.dry_multiplier==0 && params.top_n_sigma<0 && params.n_probs==0;
++            bool found=false;
++            for(auto t:params.samplers) {
++                if(t==COMMON_SAMPLER_TYPE_TOP_K){found=true;break;}
++                if(t!=COMMON_SAMPLER_TYPE_PENALTIES && t!=COMMON_SAMPLER_TYPE_DRY && t!=COMMON_SAMPLER_TYPE_TOP_N_SIGMA) eligible=false;
++            }
++            if(eligible && found && compact_logits(cur,logits,n_vocab,params.top_k)) {
++                static thread_local bool reported=false;
++                if(!reported){fprintf(stderr,"compact logits active %d -> %zu\n",n_vocab,cur.size());reported=true;}
++                cur_p={cur.data(),cur.size(),-1,false};
++                return;
++            }
+             cur.resize(n_vocab);
+             for (llama_token token_id = 0; token_id < n_vocab; token_id++) {
+                 cur[token_id] = llama_token_data{token_id, logits[token_id], 0.0f};
+--- a/common/speculative.cpp
++++ b/common/speculative.cpp
+@@ -1,3 +1,45 @@
++#include <cstdio>
++#include <cstdlib>
++
++#include <algorithm>
++#include <cstddef>
++// Only use this request's preceding tokens. Require agreement between
++// equally long matches. A shorter candidate can veto a conflicting prefix.
++template<class Tokens>
++static int suffix_extend(const Tokens &history, int anchor, Tokens &out,
++                         int minimum, int target) {
++    const int size=static_cast<int>(history.size());
++    const int used=static_cast<int>(out.size());
++    const int need=target-used;
++    const int limit=std::min(64,size+1+used);
++    if(need<=0 || minimum>limit || minimum<=used || size<minimum+need)return 0;
++    auto token=[&](int i){
++        if(i<used)return int(out[used-1-i]);
++        if(i==used)return anchor;
++        return int(history[size+used-i]);
++    };
++    int best=minimum-1,source=-1;
++    bool conflict=false;
++    for(int end=size-1;end>=std::max(minimum,size-8192);--end){
++        if(history[end-1]!=token(0))continue;
++        int n=1;
++        while(n<std::min(end,limit) && history[end-1-n]==token(n))++n;
++        if(n<minimum || n<best)continue;
++        if(n>best){
++            best=n;
++            source=end;
++            conflict=false;
++        }else{
++            const int overlap=std::min(need,size-std::max(end,source));
++            if(!std::equal(history.begin()+end,history.begin()+end+overlap,
++                           history.begin()+source))conflict=true;
++            if(size-source<need)source=end;
++        }
++    }
++    if(source<0 || conflict || size-source<need)return 0;
++    out.insert(out.end(),history.begin()+source,history.begin()+source+need);
++    return best;
++}
+ #include "speculative.h"
+ 
+ #include "common.h"
+@@ -1956,6 +1998,7 @@
+     // Row 0 corresponds to the sampled token, row N to the Nth accepted draft token.
+     std::vector<std::vector<float>> verify_h;
+     std::vector<int32_t> verify_h_rows;
++    std::vector<int> streak;
+ 
+     std::vector<int>                i_last;
+     std::vector<std::vector<float>> chain_h;
+@@ -2041,6 +2084,7 @@
+ 
+         verify_h.assign(n_seq, {});
+         verify_h_rows.assign(n_seq, 0);
++        streak.assign(n_seq,0);
+ 
+         n_batch_tgt = (int32_t) llama_n_batch(ctx_tgt);
+         verify_row0.assign(n_seq, -1);
+@@ -2075,6 +2119,7 @@
+     }
+ 
+     void begin(llama_seq_id seq_id, const llama_tokens & prompt) override {
++        streak[seq_id]=0;
+         // reset here rather than per round, or two identical requests differ
+         common_sampler_reset(smpls[seq_id].get());
+ 
+@@ -2250,6 +2295,9 @@
+         // keep track of which sequences are still drafting
+         int n_drafting = 0;
+         std::vector<bool> drafting(n_seq);
++        // Local to a single draft. No state crosses requests or sequences.
++        std::vector<double> survival(n_seq, 1.0);
++        static const double cutoff = std::atof(std::getenv("Q4_SURVIVAL") ? std::getenv("Q4_SURVIVAL") : "0.6");
+ 
+         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+             auto & dp = dparams[seq_id];
+@@ -2355,7 +2403,57 @@
+                     dp.result_q->emplace_back(cur_p->data, cur_p->data + cur_p->size);
+                 }
+ 
+-                if (params.n_max <= (int) result.size()) {
++                // The current proposal has already been paid for. Always verify it.
++                // On greedy drafting, decide whether to buy another token.
++                bool stop = false;
++                if (!dp.result_q && !chain_heads && !is_mem_shared) {
++                    const double probability = cur_p->data[0].p;
++                    survival[seq_id] *= probability;
++                    const int length = (int) result.size();
++                    static const int needed = std::atoi(std::getenv("Q4_STREAK") ? std::getenv("Q4_STREAK") : "0");
++                    static const double early = std::atof(std::getenv("Q4_EARLY") ? std::getenv("Q4_EARLY") : "0");
++
++                    if (length == 2) {
++                        static constexpr double w[2][11]={{-0.7204349620627238, 0.2404826490271765, 0.2404826490271765, 0.13499338173729086, 0.3459719163170566, 0.2958589938363705, 0.5025748188194203, -0.3410903307142973, 0.05538442098688042, -0.11567435519723647, -0.7466380914579664}, {-1.455348524719627, -0.16231184588788308, 2.0303742304208723, -0.07363421575301912, -0.25098947602274513, 0.2641045313959834, 0.7697620891115684, -0.42333215939211727, 0.24070082888745487, -0.42130427065063897, -0.7323984117968365}};
++                        const double p=probability,q=cur_p->size>1?cur_p->data[1].p:0.;
++                        const int t=cur_p->data[0].id;
++                        const double f[]={1,p,survival[seq_id],p-q,p+q,
++                            std::min(6.,std::log(std::max(p,1e-8)/std::max(q,1e-8))),
++                            double(t<256),double(t<1024),double(t<4096),double(t<16384),double(t<65536)};
++                        double z=0;
++                        for(int k=0;k<11;k++)z+=w[length-1][k]*f[k];
++                        if(1./(1.+std::exp(-z))<early)stop=true;
++                        static bool observed=false;
++                        if(!observed){std::fprintf(stderr,"q4_learned_stop threshold=%.3f\n",early);observed=true;}
++                    }
++                    // For short requests an acceptance history may never develop.
++                    // Permit a high-confidence prefix to extend the current block only.
++                    static const double burst = std::atof(std::getenv("Q4_BURST") ? std::getenv("Q4_BURST") : "2");
++                    if (length == 3 && streak[seq_id]<needed) {
++                        if (survival[seq_id] >= burst) {
++                            std::fprintf(stderr,"q4_burst %.9f\n",survival[seq_id]);
++                        } else stop = true;
++                    }
++                    if (length==3 && survival[seq_id]<cutoff) stop=true;
++                    if (length==7) {
++                        static const double second=std::atof(std::getenv("Q4_SECOND"));
++                        std::fprintf(stderr,"q4_ladder %.9f\n",survival[seq_id]);
++                        if (survival[seq_id]<second) stop=true;
++                    }
++                    static const int mode=std::atoi(std::getenv("Q4_SUFFIX"));
++                    if (dp.prompt && params.n_max==11 && (dp.n_max<0 || dp.n_max>=11)
++                            && ((mode==1 && length==3 && !stop) || (mode==3 && length==1 && probability>=0.98 && streak[seq_id]>=1))) {
++                        const int matched=suffix_extend(*dp.prompt,dp.id_last,result,mode==1?8:16,11);
++                        if(matched){
++                            std::fprintf(stderr,"q4_suffix mode=%d match=%d saved=%d\n",mode,matched,11-length);
++                            stop=true;
++                        }
++                    }
++                    if (stop || length >= params.n_max) {
++                        std::fprintf(stderr,"q4_draft %d %.4f\n", int(result.size()), survival[seq_id]);
++                    }
++                }
++                if (stop || params.n_max <= (int) result.size()) {
+                     drafting[seq_id] = false;
+                     n_drafting--;
+                     continue;
+@@ -2414,6 +2512,10 @@
+         }
+ 
+         const int32_t n_rows = verify_h_rows[seq_id];
++        if (std::getenv("Q4_TRACE_ACCEPT")) {
++            std::fprintf(stderr,"q4_verified %d %d\n", n_rows-1, (int)n_accepted);
++        }
++        streak[seq_id] = n_accepted >= 3 && n_accepted + 1 == n_rows ? std::min(1000, streak[seq_id]+1) : 0;
+         if (n_rows <= 0) {
+             return;
+         }

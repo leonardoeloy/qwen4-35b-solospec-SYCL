@@ -1,0 +1,17 @@
+/work/
+**/build/
+**/trials/
+**/deployments/
+**/results/
+__pycache__/
+*.pyc
+.venv/
+.env*
+*.gguf
+*.so*
+*.o
+*.bin
+*.log
+*.pem
+*.key
+*.safetensors

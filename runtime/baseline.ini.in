@@ -1,0 +1,38 @@
+version = 1
+[*]
+n-gpu-layers = 999
+split-mode = none
+main-gpu = 0
+ctx-size = 131072
+parallel = 1
+kv-unified-per-slot = 131072
+cache-type-k = f16
+cache-type-v = f16
+flash-attn = on
+jinja = true
+no-context-shift = true
+batch-size = 2048
+ubatch-size = 1024
+threads = 6
+metrics = true
+device = SYCL1
+override-tensor = per_layer_token_embd=CPU
+reasoning-budget = 0
+no-warmup = true
+fit = off
+temp = 1.0
+top-p = 0.95
+top-k = 20
+min-p = 0.05
+
+[qwen4-35b-a3b-q6-sycl-128k]
+spec-draft-model = @MODELS@/MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf
+spec-draft-device = SYCL0
+spec-draft-ngl = 999
+device = SYCL1,SYCL0
+split-mode = layer
+tensor-split = 40,2
+spec-draft-n-ubatch = 128
+spec-type = draft-mtp
+spec-draft-n-max = 3
+model = @MODELS@/UD-Q6_K_XL/Qwen4-35B-A3B-UD-Q6_K_XL-00001-of-00002.gguf

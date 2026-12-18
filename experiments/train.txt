@@ -1,0 +1,8 @@
+Count from 1 to 10: 1, 2,
+The first five prime numbers are 2,
+def square(x):
+The opposite of hot is
+Monday, Tuesday, Wednesday,
+The capital of Italy is
+Water freezes at
+List the colors of the rainbow:

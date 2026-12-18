@@ -1,0 +1,1 @@
+Read README.md, docs/findings.md and docs/maintenance.md before changing the worker. This snapshot records the paused 2026-12-18 release. Preserve the frozen baseline and leave the lab controller disabled. Never add model weights, private machine settings or service logs to this repository.

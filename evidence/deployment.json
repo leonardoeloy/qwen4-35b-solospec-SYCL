@@ -1,0 +1,21 @@
+{
+  "config": {
+    "deployment": "37df153d7231"
+  },
+  "model": "qwen4-35b-a3b-q6-sycl-128k",
+  "trial": "cc2733dcd4a0",
+  "confirmed": 1.8378408022333277,
+  "stream": {
+    "first_ms": 399.8,
+    "wall_ms": 444.5,
+    "chunks": 2,
+    "text": "42"
+  },
+  "tools": {
+    "schedule": true,
+    "chores": true,
+    "delivery": true
+  },
+  "active": true,
+  "slot": 131072
+}

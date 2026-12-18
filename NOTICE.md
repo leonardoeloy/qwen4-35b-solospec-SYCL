@@ -1,0 +1,5 @@
+# Source and redistribution notes
+
+The base is [ggml-org/llama.cpp](https://github.com/ggml-org/llama.cpp) at the commit in runtime/upstream.commit. The patches and modified SYCL sources, including the paired expert kernel derived from fused-gemm-esimd.cpp, retain the upstream notices and [MIT terms](licenses/llama.cpp-MIT.txt). The SYCL backend also contains Intel and LLVM notices. See [Apache 2.0](licenses/Apache-2.0.txt) and [LLVM exceptions](licenses/LLVM-exception.txt). The historical two-pass pilot used an NVIDIA research reference. Its [notice](licenses/early-reference-MIT.txt) is included for attribution.
+
+Changes in this snapshot include grouped expert execution, attention and output splitting, speculative decoding policy, compact sampling, prefill and model-specific worker routing. See docs/findings.md for the tested configuration. The Intel toolchain, drivers, upstream checkout and model files are obtained separately under their respective terms. No project-wide license for original contributions has been selected by the author.

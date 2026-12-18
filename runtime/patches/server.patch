@@ -1,0 +1,50 @@
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -1,3 +1,4 @@
++#include <cstdlib>
+ #include "server-context.h"
+ #include <atomic>
+ #include <thread>
+@@ -4367,6 +4368,15 @@
+                     }
+ 
+                     bool do_checkpoint = params_base.n_ctx_checkpoints > 0;
++                    const char * limit = std::getenv("GGML_SYCL_XMX_MAX_COLS");
++                    const int max_cols = limit ? std::atoi(limit) : 80;
++                    if (do_checkpoint && !slot.task->params.cache_prompt &&
++                        !input_tokens.has_mtmd && slot.prompt.n_tokens() == 0 &&
++                        slot.task->n_tokens() <= n_ubatch && max_cols > 0 &&
++                        slot.task->n_tokens() > max_cols + 4) {
++                        do_checkpoint = false;
++                        SLT_INF(slot, "q4_wide_prefill n=%d\n", (int)slot.task->n_tokens());
++                    }
+ 
+                     // make checkpoints only for completion tasks
+                     do_checkpoint = do_checkpoint && slot.task->type == SERVER_TASK_TYPE_COMPLETION;
+@@ -4476,7 +4486,7 @@
+                         slot.prompt.tokens.push_back(cur_tok);
+ 
+                         // break at the last user message, or at user messages at least min step past the last checkpoint
+-                        if (do_checkpoint && spans.is_user_start(slot.prompt.n_tokens())) {
++                        if (do_checkpoint && slot.task->params.cache_prompt && spans.is_user_start(slot.prompt.n_tokens())) {
+                             const auto pos = slot.prompt.n_tokens();
+                             const auto & checkpoints = slot.prompt.checkpoints;
+ 
+--- a/tools/server/server-models.cpp
++++ b/tools/server/server-models.cpp
+@@ -1245,6 +1245,15 @@
+ 
+         std::vector<std::string> child_args = inst.meta.args; // copy
+         std::vector<std::string> child_env  = base_env; // copy
++        // Do not propagate this router shim into any child.
++        set_child_env(child_env,"LD_PRELOAD","");
++        const char * selected=std::getenv("Q4_WORKER_NAME");
++        const char * worker=std::getenv("Q4_WORKER_BIN");
++        if (selected && inst.meta.name==selected && opts.role!=SERVER_ROLE_DOWNLOAD) {
++            if(!worker || worker[0]!='/' || child_args.empty()) throw std::runtime_error("missing Q4 worker");
++            child_args[0]=worker;
++        }
++
+         child_env.push_back(std::string(SERVER_ENV_ROUTER_PORT) + "=" + std::to_string(base_params.port));
+ 
+         if (opts.role == SERVER_ROLE_DOWNLOAD) {

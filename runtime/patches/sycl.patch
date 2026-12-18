@@ -1,0 +1,211 @@
+--- a/ggml/src/ggml-sycl/ggml-sycl.cpp
++++ b/ggml/src/ggml-sycl/ggml-sycl.cpp
+@@ -6782,6 +6782,7 @@
+     return skip;
+ }
+ 
++#include "promptdense.hpp"
+ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * sycl_ctx, ggml_cgraph * cgraph) {
+     ggml_sycl_conv_window_match conv_window;
+     for (int i = 0; i < cgraph->n_nodes; i++) {
+@@ -6811,6 +6812,38 @@
+             }
+         }
+ 
++        if (node->op==GGML_OP_MUL_MAT_ID && q4_ffn(*sycl_ctx,cgraph,i)) {
++            i+=3;
++            continue;
++        }
++        if(node->op==GGML_OP_RMS_NORM){
++            int skip=q4_gate(*sycl_ctx,cgraph,i);
++            if(skip){i+=skip;continue;}
++        }
++        if(node->op==GGML_OP_CONCAT){
++            int skip=q4_window(*sycl_ctx,cgraph,i);
++            if(skip){i+=skip;continue;}
++        }
++        if(node->op==GGML_OP_CONT && q4_replay_conv(*sycl_ctx,cgraph,i)){
++            i+=2;
++            continue;
++        }
++        if(node->op==GGML_OP_GET_ROWS){
++            int skipped=q4_replay_gather(*sycl_ctx,cgraph,i);
++            if(skipped){i+=skipped;continue;}
++        }
++        if(node->op==GGML_OP_UNARY){
++            int skip=q4_shared_gate(*sycl_ctx,cgraph,i);
++            if(skip){i+=skip;continue;}
++        }
++        if(node->op==GGML_OP_MUL && q4_weighted(*sycl_ctx,cgraph,i)){
++            i+=15;
++            continue;
++        }
++        if(node->op==GGML_OP_UNARY && q4_post(*sycl_ctx,cgraph,i)){
++            i+=2;
++            continue;
++        }
+         const int nodes_to_skip = ggml_sycl_fuse(*sycl_ctx, cgraph, i);
+         if (nodes_to_skip != 0) {
+             i += nodes_to_skip;
+--- a/ggml/src/ggml-sycl/fused-gemm-esimd.cpp
++++ b/ggml/src/ggml-sycl/fused-gemm-esimd.cpp
+@@ -1,3 +1,4 @@
++#include <cstdio>
+ #include "fused-gemm-esimd.hpp"
+ 
+ #include <sycl/ext/intel/esimd.hpp>
+@@ -608,6 +609,7 @@
+         grouped_gemm_esimd::simd<float, MR>        d0, d1;  // per k half
+     };
+     struct sb_t {
++        grouped_gemm_esimd::simd<uint32_t, MR * 8> hi, lo0, lo1;
+         grouped_gemm_esimd::simd<uint32_t, MR> sc[4];  // the 16 int8 scales
+         grouped_gemm_esimd::simd<float, MR>    d;
+     };
+@@ -621,18 +623,35 @@
+     }
+     template <typename Sl> static ESIMD_INLINE void load_sb(sb_t & sb, const Sl & s, const int ib) {
+         using namespace grouped_gemm_esimd;
++        bool transposed=false;
++        if constexpr (std::is_same_v<Sl,slice<16,true>>) if (!s.aos && (s.bpr%2)==0 && s.bpr>=2) {
++            transposed=true;
++            const unsigned pitch=s.bpr*SC.size;
++            auto ptr=reinterpret_cast<const uint32_t*>(s.x+size_t(s.nblocks)*SC.pre);
++            simd<uint32_t,64> scales=load_2d<uint32_t,4,16,1,true,false>(
++                ptr,pitch-1,s.M-1,pitch-1,4*ib,s.m0);
++#pragma unroll
++            for(int w=0;w<4;w++) sb.sc[w]=scales.template select<16,1>(16*w);
++        }
++        if(!transposed) {
+ #pragma unroll
+         for (int w = 0; w < 4; ++w) {
+             sb.sc[w] = s.u32(SC, ib, 4 * w);
+         }
++        }
+         simd<uint16_t, MR> dh = s.u16(D, ib, 0);
+         sb.d = simd<sycl::half, MR>(dh.template bit_cast_view<sycl::half>());
+     }
+     template <typename Sl> static ESIMD_INLINE void load(raw & r, sb_t & sb, const Sl & s, const int kb, const int j) {
+         using namespace grouped_gemm_esimd;
+         const int ib = kb / 8, h = j / 4, q = j % 4;
+-        simd<uint32_t, MR * 8> ql = s.template rows<8>(QL, ib, 64 * h + 32 * (q & 1));
+-        simd<uint32_t, MR * 8> qh = s.template rows<8>(QH, ib, 32 * h);
++        if (q == 0) {
++            sb.hi = s.template rows<8>(QH, ib, 32 * h);
++            sb.lo0 = s.template rows<8>(QL, ib, 64 * h);
++            sb.lo1 = s.template rows<8>(QL, ib, 64 * h + 32);
++        }
++        auto qh = sb.hi;
++        auto ql = (q & 1) ? sb.lo1 : sb.lo0;
+         r.q = ((ql >> (4 * (q >> 1))) & 0x0F0F0F0Fu) | (((qh >> (2 * q)) & 0x03030303u) << 4);
+         // scales 2j and 2j + 1: bytes 2 (j % 2) and 2 (j % 2) + 1 of dword j / 2, sign extended
+         simd<uint32_t, MR> w  = dword_of(sb.sc, j / 2);
+@@ -842,11 +861,20 @@
+ 
+     void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
+         if constexpr (grouped_gemm_built<A>()) {
+-            run(it);
+-        }
+-    }
+-
+-    ESIMD_INLINE void run(sycl::nd_item<1> it) const {
++            // Each ESIMD work group has one thread. Check the actual
++            // schedule tile, including partial tiles of a longer prompt.
++            if constexpr (std::is_same_v<block_q_t, block_q6_K> && A::NW == 16 && A::L2D && KS == 1) {
++                const auto tile = tiles[it.get_global_id(0) / (M / A::MR)];
++                if (tile.n1 - tile.n0 <= A::NW) {
++                    run<1>(it);
++                    return;
++                }
++            }
++            run<GGML_SYCL_GROUPED_GEMM_BN / A::NW>(it);
++        }
++    }
++
++    template<int NT> ESIMD_INLINE void run(sycl::nd_item<1> it) const {
+         using namespace sycl::ext::intel::esimd;
+         namespace xmx = sycl::ext::intel::esimd::xmx;
+         constexpr int MR = A::MR;
+@@ -854,7 +882,7 @@
+         constexpr int RC = GROUPED_GEMM_RC;
+         constexpr int RG = MR / RC; // dpas row groups of this thread
+         constexpr int BN = GGML_SYCL_GROUPED_GEMM_BN;
+-        constexpr int NT = BN / NW;
++        static_assert(NT * NW <= BN);
+ 
+         if constexpr (F::slm_bytes > 0) {
+             // the format's lookup table; a work-group is one thread, so nothing else writes it
+@@ -871,7 +899,7 @@
+         if (tile.n1 <= tile.n0) {
+             return;
+         }
+-        const int b0 = t * BN; // the tile's packed-B columns
++        const int b0 = dst_rows.ne1==-8 ? tile.n0 : t * BN; // the tile's packed-B columns
+ 
+         // the slice of this expert
+         const int             bpr = K / F::qk;
+@@ -913,7 +941,7 @@
+             i2                    = gather<int32_t, BN>(mp + 1, mo, cm);
+             // once per thread in 32 bits: a 64-bit modulo per column is emulated, and at 20 columns a
+             // tile it cost more than the whole GEMM (7.2 vs 3.1 ms)
+-            r1 = i1 % simd<int32_t, BN>((int32_t) dst_rows.ne1);
++            r1 = dst_rows.ne1==-8 ? i1 : i1 % simd<int32_t, BN>((int32_t) dst_rows.ne1);
+         }
+ 
+         // One k step at a time: the format's stored bits for the MR rows, and the 16 k pairs x NW
+@@ -929,7 +957,11 @@
+         int           split     = 0;
+         int           split_end = KS > 1 ? nstep / KS : nstep;
+         typename F::sb_t sb;
+-        for (int kb = 0; kb < nstep; ++kb) {
++        constexpr int steps=std::is_same_v<block_q_t,block_q6_K> && A::L2D && KS==1 && !AOS ? 8 : 1;
++        for (int base=0; base<nstep; base+=steps) {
++#pragma unroll
++            for(int i=0;i<steps;i++){
++            const int kb=base+i;
+             const int j = kb % KPB;
+             if (j == 0) {
+                 F::load_sb(sb, sl, kb / KPB);
+@@ -1009,13 +1041,14 @@
+                 }
+             }
+         }
++        }
+         (void) split;
+         (void) split_end;
+ 
+         // column c of the tile: MR consecutive floats of one dst row. Unrolled, so c indexes the
+         // accumulators at compile time; a runtime index sends them all to private memory.
+ #pragma unroll
+-        for (int c = 0; c < BN; ++c) {
++        for (int c = 0; c < NT * NW; ++c) {
+             if (c >= ncols) {
+                 continue;
+             }
+@@ -1104,6 +1137,16 @@
+         Npad % 16 != 0) {
+         return false;
+     }
++    if constexpr(std::is_same_v<block_q_t,block_q6_K> && A::L2D && A::MR==16) {
++        if(reordered && (K==512 || K==2048) && n_tiles>256){
++            static int seen=0;
++            int bit=K==512 ? 1 : 2;
++            if(!(seen&bit)){
++                seen|=bit;
++                std::fprintf(stderr,"q4_prompt_q6 K=%d M=%d tiles=%lld\n",K,M,(long long)n_tiles);
++            }
++        }
++    }
+     if (reordered) {
+         grouped_gemm_esimd_launch<block_q_t, T, false, A>(src0_dd, expert_stride, tiles, packed, dst, M, Npad, K,
+                                                           dst_rows, n_tiles, stream);
+@@ -1131,7 +1174,8 @@
+                   "the header's format list and the formats implemented here must agree");
+     static_assert(NW == 8 || NW == 16, "the dpas widths of Xe-HPG and of Xe2 / Xe-HPC");
+     if constexpr (NW == 16) {
+-        return grouped_gemm_esimd_run<block_q_t, T, grouped_gemm_xe2>(src0_dd, expert_stride, tiles, packed, dst, M,
++        using arch = std::conditional_t<std::is_same_v<block_q_t, block_q6_K>, grouped_gemm_arch<16,16,true>, grouped_gemm_xe2>;
++        return grouped_gemm_esimd_run<block_q_t, T, arch>(src0_dd, expert_stride, tiles, packed, dst, M,
+                                                                       Npad, K, dst_rows, reordered, n_tiles, stream);
+     } else {
+         return grouped_gemm_esimd_run<block_q_t, T, grouped_gemm_xehpg>(src0_dd, expert_stride, tiles, packed, dst, M,
